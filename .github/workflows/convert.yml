@@ -84,13 +84,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p input out
+          IN=""
           if [ "$SOURCE" = "url" ]; then
             if [ -z "$URL" ]; then echo "::error::url is empty"; exit 1; fi
             curl -fL --retry 3 --proto '=http,https' --proto-redir '=http,https' -o input/model.safetensors "$URL"
-            echo "INPUT=input/model.safetensors" >> "$GITHUB_ENV"
+            IN="input/model.safetensors"
           elif [ "$SOURCE" = "repo" ]; then
             if [ ! -f "$PATH_IN" ]; then echo "::error::file not found in repo: $PATH_IN"; exit 1; fi
-            echo "INPUT=$PATH_IN" >> "$GITHUB_ENV"
+            IN="$PATH_IN"
           else
             if [ -z "$TAG" ]; then TAG=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName); fi
             if [ -z "$ASSET" ]; then
@@ -98,9 +99,10 @@ jobs:
             fi
             if [ -z "$ASSET" ]; then echo "::error::no .safetensors asset found in release $TAG"; exit 1; fi
             gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$ASSET" -D input --clobber
-            echo "INPUT=input/$ASSET" >> "$GITHUB_ENV"
+            IN="input/$ASSET"
           fi
-          ls -lh "$INPUT"
+          echo "INPUT=$IN" >> "$GITHUB_ENV"
+          ls -lh "$IN"
 
       - name: Convert
         env:
