@@ -1,0 +1,146 @@
+name: LoKr -> LoRA
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Where the LoKr file comes from (release / repo / url)"
+        type: choice
+        options:
+          - release
+          - repo
+          - url
+        default: release
+      asset:
+        description: "Release asset name (source=release; leave empty to use the first .safetensors asset)"
+        required: false
+        default: ""
+      release_tag:
+        description: "Release tag (source=release; leave empty for the latest release)"
+        required: false
+        default: ""
+      path:
+        description: "Path inside the repo (source=repo)"
+        required: false
+        default: "input/model.safetensors"
+      url:
+        description: "Direct download URL (source=url)"
+        required: false
+        default: ""
+      rank:
+        description: "LoRA rank after conversion (64 / 96 / 128 / 192 ...)"
+        required: false
+        default: "128"
+      dtype:
+        description: "Output data type"
+        type: choice
+        options:
+          - f16
+          - bf16
+          - f32
+        default: f16
+      exact:
+        description: "Exact SVD (slower, most accurate)"
+        type: boolean
+        default: false
+      check_error:
+        description: "Recompute the reconstruction error after truncation"
+        type: boolean
+        default: false
+      alpha_scale:
+        description: "Force the total scale applied to the expanded matrix (leave empty for automatic alpha / dim)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install numpy
+        run: pip install "numpy>=1.24"
+
+      - name: Fetch the LoKr file
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE: ${{ inputs.source }}
+          ASSET: ${{ inputs.asset }}
+          TAG: ${{ inputs.release_tag }}
+          PATH_IN: ${{ inputs.path }}
+          URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          mkdir -p input out
+          if [ "$SOURCE" = "url" ]; then
+            if [ -z "$URL" ]; then echo "::error::url is empty"; exit 1; fi
+            curl -fL --retry 3 --proto '=http,https' --proto-redir '=http,https' -o input/model.safetensors "$URL"
+            echo "INPUT=input/model.safetensors" >> "$GITHUB_ENV"
+          elif [ "$SOURCE" = "repo" ]; then
+            if [ ! -f "$PATH_IN" ]; then echo "::error::file not found in repo: $PATH_IN"; exit 1; fi
+            echo "INPUT=$PATH_IN" >> "$GITHUB_ENV"
+          else
+            if [ -z "$TAG" ]; then TAG=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName); fi
+            if [ -z "$ASSET" ]; then
+              ASSET=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | grep -i '\.safetensors$' | head -n 1 || true)
+            fi
+            if [ -z "$ASSET" ]; then echo "::error::no .safetensors asset found in release $TAG"; exit 1; fi
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$ASSET" -D input --clobber
+            echo "INPUT=input/$ASSET" >> "$GITHUB_ENV"
+          fi
+          ls -lh "$INPUT"
+
+      - name: Convert
+        env:
+          RANK: ${{ inputs.rank }}
+          DTYPE: ${{ inputs.dtype }}
+          EXACT: ${{ inputs.exact }}
+          CHECK_ERROR: ${{ inputs.check_error }}
+          ALPHA_SCALE: ${{ inputs.alpha_scale }}
+        run: |
+          set -euo pipefail
+          RANK="${RANK:-128}"
+          if ! echo "$RANK" | grep -Eq '^[0-9]+$' || [ "$RANK" -lt 1 ]; then echo "::error::rank must be a positive integer"; exit 1; fi
+          OUT="out/model.lora-r${RANK}-${DTYPE}.safetensors"
+          ARGS=(--rank "$RANK" --dtype "$DTYPE" -o "$OUT" --force)
+          if [ "$EXACT" = "true" ]; then ARGS+=(--exact); fi
+          if [ "$CHECK_ERROR" = "true" ]; then ARGS+=(--check-error); fi
+          if [ -n "$ALPHA_SCALE" ]; then ARGS+=(--alpha-scale "$ALPHA_SCALE"); fi
+          echo "Converting $INPUT -> $OUT (rank=$RANK, dtype=$DTYPE)"
+          python lokr2lora.py "$INPUT" "${ARGS[@]}" | tee convert.log
+          ls -lh "$OUT"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## LoKr -> LoRA conversion"
+            echo ""
+            if [ -f convert.log ]; then
+              echo '```'
+              tail -n 60 convert.log
+              echo '```'
+            fi
+            echo "Download the converted file from **Artifacts** at the bottom of this page, then import it in Spark: LoRA -> import."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the converted LoRA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lora-r${{ inputs.rank }}-${{ inputs.dtype }}
+          path: out/*.safetensors
+          retention-days: 30
+          if-no-files-found: error
